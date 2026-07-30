@@ -21,6 +21,7 @@
 
   Potřebné knihovny:
   - LiquidCrystal_I2C (Frank de Brabander nebo kompatibilní)
+  - ArduinoJson 6.x nebo 7.x
   - knihovny ESP32 jsou součástí Arduino ESP32 core
 
   DŮLEŽITÉ:
@@ -38,6 +39,7 @@
 #include <LiquidCrystal_I2C.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#include <ArduinoJson.h>
 #include <time.h>
 
 // ============================================================
@@ -59,6 +61,17 @@ static const char* TZ_CZECH = "CET-1CEST,M3.5.0/2,M10.5.0/3";
 static const char* NTP1 = "pool.ntp.org";
 static const char* NTP2 = "time.google.com";
 static const char* NTP3 = "cz.pool.ntp.org";
+
+// Railway cloud. Doplň veřejnou doménu služby a stejný klíč jako DEVICE_API_KEY
+// v Railway. Koncové lomítko v CLOUD_BASE_URL není potřeba.
+const char* CLOUD_BASE_URL = "https://DOPLNIT.up.railway.app";
+const char* DEVICE_ID = "stanicebox-01";
+const char* DEVICE_API_KEY = "DOPLNIT";
+const char* FIRMWARE_VERSION = "0.8.3-cloud";
+
+static const uint32_t CLOUD_MESSAGE_INTERVAL_MS = 5000UL;
+static const uint32_t CLOUD_STATUS_INTERVAL_MS = 15000UL;
+static const uint16_t CLOUD_HTTP_TIMEOUT_MS = 3500;
 
 // LCD adresa: nejčastěji 0x27, někdy 0x3F.
 static const uint8_t LCD_ADDRESS = 0x27;
@@ -217,6 +230,23 @@ uint8_t batteryPercent = 0;
 bool usbPowerPresent = false;
 uint32_t lastPowerUpdateMs = 0;
 static const uint32_t POWER_UPDATE_INTERVAL_MS = 5000UL;
+
+// Railway běží v oddělené FreeRTOS úloze. Hlavní loop proto nikdy nečeká
+// na DNS, TLS ani odpověď serveru.
+TaskHandle_t cloudTaskHandle = nullptr;
+SemaphoreHandle_t cloudMutex = nullptr;
+String lastCloudMessageId = "";
+String pendingCloudMessageId = "";
+String pendingCloudMessageText = "";
+String pendingCloudClearId = "";
+String pendingCloudAckId = "";
+String pendingCloudClearAckId = "";
+bool pendingCloudMessage = false;
+bool pendingCloudClear = false;
+
+void cloudWorkerTask(void* parameter);
+void processCloudResults();
+bool cloudConfigured();
 
 // ============================================================
 //                      POMOCNÉ FUNKCE
@@ -1697,9 +1727,13 @@ void handleSetMessage() {
 
   customMessage = message;
   customMessageActive = true;
+  if (cloudMutex != nullptr) xSemaphoreTake(cloudMutex, portMAX_DELAY);
+  lastCloudMessageId = "";
+  if (cloudMutex != nullptr) xSemaphoreGive(cloudMutex);
 
   preferences.putString("message", customMessage);
   preferences.putBool("msgActive", true);
+  preferences.remove("cloudMsgId");
 
   alertActive = false;
   autoPageRotation = true;
@@ -1715,11 +1749,22 @@ void handleSetMessage() {
 }
 
 void handleClearMessage() {
+  String clearedCloudId;
+  if (cloudMutex != nullptr) xSemaphoreTake(cloudMutex, portMAX_DELAY);
+  clearedCloudId = lastCloudMessageId;
+  lastCloudMessageId = "";
+  if (cloudMutex != nullptr) xSemaphoreGive(cloudMutex);
   customMessage = "";
   customMessageActive = false;
 
   preferences.remove("message");
   preferences.putBool("msgActive", false);
+  preferences.remove("cloudMsgId");
+  if (clearedCloudId.length() > 0 && cloudMutex != nullptr) {
+    xSemaphoreTake(cloudMutex, portMAX_DELAY);
+    pendingCloudClearAckId = clearedCloudId;
+    xSemaphoreGive(cloudMutex);
+  }
 
   lastEvent = "Vlastni zprava smazana";
   lastPageSwitchMs = millis();
@@ -1954,6 +1999,7 @@ void setup() {
   customMessage = preferences.getString("message", "");
   customMessageActive = preferences.getBool("msgActive", false) &&
                         customMessage.length() > 0;
+  lastCloudMessageId = preferences.getString("cloudMsgId", "");
   buzzerEnabled = preferences.getBool("buzzer", true);
   Serial.printf("[OK] Podsviceni LCD: %s\n", backlightOn ? "zapnuto" : "vypnuto");
   Serial.printf("[OK] Vlastni zprava: %s\n",
@@ -2006,6 +2052,18 @@ void setup() {
   configureClock();
   setupWebServer();
 
+  cloudMutex = xSemaphoreCreateMutex();
+  if (cloudMutex != nullptr) {
+    xTaskCreatePinnedToCore(
+      cloudWorkerTask, "railway-cloud", 12288, nullptr, 1,
+      &cloudTaskHandle, 0);
+    Serial.println(cloudConfigured()
+      ? F("[OK] Railway cloudova komunikace spustena.")
+      : F("[CLOUD] Dopln CLOUD_BASE_URL a DEVICE_API_KEY."));
+  } else {
+    Serial.println(F("[CLOUD] Nelze vytvorit synchronizacni mutex."));
+  }
+
   if (lcdReady) {
     lcdLine(2, WiFi.status() == WL_CONNECTED ? "WiFi pripojeno" : "Nouzovy AP aktivni");
     lcdLine(3, apMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString());
@@ -2050,6 +2108,7 @@ void setup() {
 
 void loop() {
   server.handleClient();
+  processCloudResults();
   updateButtons();
   maintainConnectivity();
   maintainOnlineData();
@@ -2114,4 +2173,277 @@ void loop() {
   }
 
   delay(2);
+}
+
+// Railway používá veřejný HTTPS certifikát. ESP32 zde záměrně používá
+// setInsecure(), protože kořenový certifikát Railway se může při změně domény
+// nebo poskytovatele obnovit. Přenos je šifrovaný, ale certifikát není ověřen;
+// bezpečnost požadavků proto stojí také na tajném X-Device-Key. Pro přísné
+// ověření nahraď tuto funkci voláním client.setCACert() s aktuálním CA řetězcem.
+void configureCloudTls(WiFiClientSecure& client) {
+  client.setInsecure();
+  client.setTimeout(CLOUD_HTTP_TIMEOUT_MS / 1000);
+}
+
+bool cloudConfigured() {
+  return String(CLOUD_BASE_URL).startsWith("https://") &&
+         String(CLOUD_BASE_URL).indexOf("DOPLNIT") < 0 &&
+         String(DEVICE_API_KEY) != "DOPLNIT" &&
+         strlen(DEVICE_API_KEY) >= 8;
+}
+
+String cloudUrl(const char* path) {
+  String base = CLOUD_BASE_URL;
+  while (base.endsWith("/")) base.remove(base.length() - 1);
+  return base + path;
+}
+
+int cloudRequest(const char* method, const String& url,
+                 const String& body, String& response) {
+  WiFiClientSecure client;
+  configureCloudTls(client);
+  HTTPClient http;
+  http.setConnectTimeout(CLOUD_HTTP_TIMEOUT_MS);
+  http.setTimeout(CLOUD_HTTP_TIMEOUT_MS);
+  if (!http.begin(client, url)) return -1;
+
+  http.addHeader("X-Device-Key", DEVICE_API_KEY);
+  if (body.length() > 0) http.addHeader("Content-Type", "application/json");
+
+  int code = -1;
+  if (strcmp(method, "GET") == 0) {
+    code = http.GET();
+  } else {
+    code = http.POST(body);
+  }
+  if (code > 0) response = http.getString();
+  http.end();
+  return code;
+}
+
+void queueCloudMessage(const String& id, const String& text) {
+  if (cloudMutex == nullptr) return;
+  xSemaphoreTake(cloudMutex, portMAX_DELAY);
+  pendingCloudMessageId = id;
+  pendingCloudMessageText = text;
+  pendingCloudMessage = true;
+  xSemaphoreGive(cloudMutex);
+}
+
+void queueCloudClear(const String& id) {
+  if (cloudMutex == nullptr) return;
+  xSemaphoreTake(cloudMutex, portMAX_DELAY);
+  pendingCloudClearId = id;
+  pendingCloudClear = true;
+  xSemaphoreGive(cloudMutex);
+}
+
+void pollCloudMessage() {
+  String response;
+  const String url = cloudUrl("/api/device/message?deviceId=") + DEVICE_ID;
+  const int code = cloudRequest("GET", url, "", response);
+  if (code != HTTP_CODE_OK) {
+    if (code > 0) Serial.printf("[CLOUD] Zprava: HTTP %d\n", code);
+    return;
+  }
+
+  DynamicJsonDocument doc(1024);
+  if (deserializeJson(doc, response) != DeserializationError::Ok) {
+    Serial.println(F("[CLOUD] Zprava: neplatny JSON."));
+    return;
+  }
+
+  const bool hasMessage = doc["hasMessage"] | false;
+  if (!hasMessage) {
+    String currentId;
+    xSemaphoreTake(cloudMutex, portMAX_DELAY);
+    currentId = lastCloudMessageId;
+    xSemaphoreGive(cloudMutex);
+    if (currentId.length() > 0) queueCloudClear(currentId);
+    return;
+  }
+
+  const String id = doc["message"]["id"].as<String>();
+  String text = doc["message"]["text"].as<String>();
+  text.replace("\r", " ");
+  text.replace("\n", " ");
+  text.trim();
+  if (id.length() == 0 || text.length() == 0) return;
+  if (text.length() > CUSTOM_MESSAGE_MAX_LENGTH) {
+    text = text.substring(0, CUSTOM_MESSAGE_MAX_LENGTH);
+  }
+
+  String currentId;
+  xSemaphoreTake(cloudMutex, portMAX_DELAY);
+  currentId = lastCloudMessageId;
+  xSemaphoreGive(cloudMutex);
+  if (id != currentId) queueCloudMessage(id, text);
+}
+
+bool sendCloudConfirmation(const char* path, const String& messageId) {
+  if (messageId.length() == 0) return true;
+  DynamicJsonDocument doc(384);
+  doc["deviceId"] = DEVICE_ID;
+  doc["messageId"] = messageId;
+  String body;
+  serializeJson(doc, body);
+  String response;
+  const int code = cloudRequest("POST", cloudUrl(path), body, response);
+  if (code < 200 || code >= 300) {
+    Serial.printf("[CLOUD] Potvrzeni %s: HTTP %d\n", path, code);
+    return false;
+  }
+  return true;
+}
+
+String cloudShiftRemaining(time_t endTime, time_t now) {
+  long total = endTime > now
+    ? static_cast<long>(difftime(endTime, now))
+    : 0;
+  const long hours = total / 3600L;
+  const int minutes = (total % 3600L) / 60L;
+  const int seconds = total % 60L;
+  char value[16];
+  snprintf(value, sizeof(value), "%02ld:%02d:%02d", hours, minutes, seconds);
+  return String(value);
+}
+
+void sendCloudStatus() {
+  const time_t now = time(nullptr);
+  const ShiftState shift = calculateShift(now);
+  DynamicJsonDocument doc(1536);
+  doc["deviceId"] = DEVICE_ID;
+  doc["firmwareVersion"] = FIRMWARE_VERSION;
+  doc["shift"] = shiftName(shift.id);
+  doc["shiftRemaining"] = cloudShiftRemaining(shift.end, now);
+  doc["batteryVoltage"] = serialized(String(batteryVoltage, 2));
+  doc["batteryPercent"] = batteryPercent;
+  doc["powerSource"] = powerSourceText();
+  doc["wifiRssi"] = WiFi.RSSI();
+  doc["localIp"] = WiFi.localIP().toString();
+  doc["weather"] = weather.valid
+    ? weatherDescriptionWeb(weather.weatherCode) + ", " +
+      String(weather.temperature, 1) + " C"
+    : "Nejsou data";
+  doc["nameday"] = namedayValid ? todayNameday : "Nejsou data";
+
+  xSemaphoreTake(cloudMutex, portMAX_DELAY);
+  doc["displayedMessageId"] = lastCloudMessageId;
+  doc["displayedMessage"] = customMessageActive ? customMessage : "";
+  xSemaphoreGive(cloudMutex);
+
+  String body;
+  serializeJson(doc, body);
+  String response;
+  const int code = cloudRequest(
+    "POST", cloudUrl("/api/device/status"), body, response);
+  if (code < 200 || code >= 300) {
+    Serial.printf("[CLOUD] Stav: HTTP %d\n", code);
+  }
+}
+
+void cloudWorkerTask(void* parameter) {
+  uint32_t lastMessagePoll = 0;
+  uint32_t lastStatusPost = 0;
+  for (;;) {
+    if (cloudConfigured() && WiFi.status() == WL_CONNECTED) {
+      const uint32_t nowMs = millis();
+      if (lastMessagePoll == 0 ||
+          nowMs - lastMessagePoll >= CLOUD_MESSAGE_INTERVAL_MS) {
+        lastMessagePoll = nowMs;
+        pollCloudMessage();
+      }
+      if (lastStatusPost == 0 ||
+          nowMs - lastStatusPost >= CLOUD_STATUS_INTERVAL_MS) {
+        lastStatusPost = nowMs;
+        sendCloudStatus();
+      }
+
+      String ackId;
+      String clearAckId;
+      xSemaphoreTake(cloudMutex, portMAX_DELAY);
+      ackId = pendingCloudAckId;
+      clearAckId = pendingCloudClearAckId;
+      xSemaphoreGive(cloudMutex);
+      if (sendCloudConfirmation("/api/device/message/ack", ackId) &&
+          ackId.length() > 0) {
+        xSemaphoreTake(cloudMutex, portMAX_DELAY);
+        if (pendingCloudAckId == ackId) pendingCloudAckId = "";
+        xSemaphoreGive(cloudMutex);
+      }
+      if (sendCloudConfirmation(
+            "/api/device/message/clear-ack", clearAckId) &&
+          clearAckId.length() > 0) {
+        xSemaphoreTake(cloudMutex, portMAX_DELAY);
+        if (pendingCloudClearAckId == clearAckId) {
+          pendingCloudClearAckId = "";
+        }
+        xSemaphoreGive(cloudMutex);
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+}
+
+void processCloudResults() {
+  if (cloudMutex == nullptr) return;
+  String newId;
+  String newText;
+  String clearId;
+  bool applyMessage = false;
+  bool applyClear = false;
+
+  xSemaphoreTake(cloudMutex, portMAX_DELAY);
+  if (pendingCloudMessage) {
+    newId = pendingCloudMessageId;
+    newText = pendingCloudMessageText;
+    pendingCloudMessage = false;
+    applyMessage = true;
+  }
+  if (pendingCloudClear) {
+    clearId = pendingCloudClearId;
+    pendingCloudClear = false;
+    applyClear = true;
+  }
+  xSemaphoreGive(cloudMutex);
+
+  if (applyMessage) {
+    customMessage = newText;
+    customMessageActive = true;
+    xSemaphoreTake(cloudMutex, portMAX_DELAY);
+    lastCloudMessageId = newId;
+    xSemaphoreGive(cloudMutex);
+    preferences.putString("message", customMessage);
+    preferences.putBool("msgActive", true);
+    preferences.putString("cloudMsgId", lastCloudMessageId);
+    alertActive = false;
+    autoPageRotation = true;
+    lastPageSwitchMs = millis();
+    lastEvent = "Prijata zprava z Railway";
+    showCustomMessageOnLcd();
+    buzzerPatternMessage();
+    xSemaphoreTake(cloudMutex, portMAX_DELAY);
+    pendingCloudAckId = newId;
+    xSemaphoreGive(cloudMutex);
+    Serial.printf("[CLOUD] Nova zprava ID %s zobrazena.\n", newId.c_str());
+  }
+
+  if (applyClear && clearId == lastCloudMessageId) {
+    customMessage = "";
+    customMessageActive = false;
+    xSemaphoreTake(cloudMutex, portMAX_DELAY);
+    lastCloudMessageId = "";
+    xSemaphoreGive(cloudMutex);
+    preferences.remove("message");
+    preferences.putBool("msgActive", false);
+    preferences.remove("cloudMsgId");
+    lastEvent = "Railway zprava smazana";
+    lastPageSwitchMs = millis();
+    renderLcdPage();
+    buzzerPatternMessageCleared();
+    xSemaphoreTake(cloudMutex, portMAX_DELAY);
+    pendingCloudClearAckId = clearId;
+    xSemaphoreGive(cloudMutex);
+    Serial.printf("[CLOUD] Zprava ID %s smazana.\n", clearId.c_str());
+  }
 }
